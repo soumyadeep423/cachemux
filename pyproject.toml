@@ -1,0 +1,43 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cachemux"
+version = "0.0.1"
+description = "One wrapper for LLM context caching across providers. Measures whether it actually pays."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [{ name = "Soumyadeep Das" }]
+keywords = ["llm", "cache", "prompt-caching", "openai", "anthropic", "gemini", "cost"]
+
+# No runtime dependencies on purpose. Anything we need from a provider SDK is
+# read off objects the caller already has, so installing cachemux never drags
+# in a package the caller did not ask for.
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=7.4",
+  "pytest-asyncio>=0.23",
+  "ruff>=0.5",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cachemux"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S"]
+# S110: try/except/pass is deliberate where observation must never break a call.
+ignore = ["S110"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101"]  # assert is the point of a test
