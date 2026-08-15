@@ -2,8 +2,8 @@
 
 # cachemux
 
-**One wrapper for LLM context caching across providers.**
-Measures whether it pays, and sets it up when it does.
+**Stop paying full price for the same prompt tokens.**
+One wrapper makes LLM context caching measurable — and makes it pay — across OpenAI, Anthropic and Gemini.
 
 [![PyPI](https://img.shields.io/pypi/v/cachemux.svg)](https://pypi.org/project/cachemux/)
 [![Tests](https://img.shields.io/badge/tests-79%20passing-brightgreen.svg)](tests/)
@@ -14,6 +14,20 @@ Measures whether it pays, and sets it up when it does.
 </div>
 
 ---
+
+Providers sell cached input tokens at **90% off** — and make it your job to collect. Anthropic wants breakpoints placed, OpenAI wants routing pinned, Gemini rents you cache objects that bill by the hour whether or not anyone reads them. Get it wrong and caching **costs more than not caching**: a cache written and never read is a 25% surcharge on nothing.
+
+cachemux is one line:
+
+```bash
+pip install cachemux
+```
+
+- ⚡ **Drop-in.** Wrap your existing SDK client; change nothing else.
+- 💰 **Pays or it doesn't act.** Every caching decision clears a measured break-even (a 1.25× write needs 1.28 reads) before a single request is touched.
+- 🔍 **Names the culprit.** Not "hit rate dropped" — *"the timestamp in `system` voids ~7,500 cacheable tokens per request."*
+- 🛡️ **Never breaks a call.** cachemux failing means your request goes out exactly as written. There's a test for it.
+- 📦 **Zero dependencies.** ~26 KB wheel, nothing dragged in.
 
 ```python
 from anthropic import Anthropic
@@ -29,18 +43,27 @@ print(recorder.report(base_input_per_mtok=5.0))
 
 ```text
 cachemux report
-  calls           : 3 (0 errored)
-  hit rate        : 66.7%
-  cache reads     : 400,000
-  cache writes    : 200,000
-  net saved       : 1.5500  (saving money)
+  calls           : 12 (0 errored)
+  hit rate        : 91.7%
+  input tokens    : 480
+  cache reads     : 23,100
+  cache writes    : 2,100
+  auto applied    : 9 requests
+  cache spend     : 0.0247
+  uncached cost   : 0.1260
+  net saved       : 0.1013  (saving money)
 
 prefix: anthropic / claude-opus-5
-  stable prefix     : 1 blocks, ~1240 tokens
+  requests analysed : 12
+  stable prefix     : 2 blocks, ~2037 tokens
   volatile blocks   :
-    [1] messages[0]: 3 variants, ~9 tokens uncacheable from here
-  verdict: worth it - a write costs 1.25x, so it needs 1.28 reads; 2.0 expected
+    [2] messages[0]: 12 variants, ~12 tokens uncacheable from here
+
+  fix [2] messages[0] first: it alone costs ~12 tokens of cacheable prefix per request.
+  verdict: worth it - a write costs 1.25x, so it needs 1.28 reads; 11.0 expected
 ```
+
+The first call is always the cache *write*, so short sessions read low; the rate climbs toward 100% as reuse accumulates.
 
 Try it with no API key: `python examples/demo.py`
 
@@ -72,15 +95,11 @@ A hit-rate dashboard shows none of that.
 
 ## How it works
 
-```mermaid
-flowchart LR
-    A[your code] --> P{PREPARE<br/>four gates}
-    P -->|worth it| ACT[breakpoint / cache key / rental]
-    P -->|not yet| S[SEND]
-    ACT --> S
-    S --> API[(provider API)]
-    API --> O[OBSERVE + RECORD]
-    O -.->|next request reads this| P
+```text
+your code ──▶ PREPARE (four gates) ──worth it──▶ ACT ──▶ SEND ──▶ provider API
+                  ▲            │                          ▲           │
+                  │            └──────── not yet ─────────┘           ▼
+                  └─────── next request reads this ─────── OBSERVE + RECORD
 ```
 
 Every request is fingerprinted; every caching decision is made from what was actually measured, never a guess. If cachemux fails at any step, the call still goes through uncached — **a caching layer must never take down an app**, and there's a test for it.
