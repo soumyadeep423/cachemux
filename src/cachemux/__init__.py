@@ -11,6 +11,7 @@ Wrapping observes: calls are timed, cache usage is recorded, and the prompt's
 block structure is profiled so the report can say which part of it is stopping
 the cache from working.
 """
+from importlib.metadata import version
 from typing import Any, Optional
 
 from .analysis import Block, PrefixProfile, blocks_for, diagnose, estimate_reuse, explain
@@ -18,7 +19,9 @@ from .core import Call, Recorder, wrap
 from .economics import Pricing, Verdict, break_even_reads, pricing_for, should_cache
 from .providers import Usage, detect_provider, minimum_tokens
 
-__version__ = "0.0.1"
+# Single-sourced from pyproject.toml via the installed package metadata, so
+# the version is bumped in exactly one place.
+__version__ = version("cachemux")
 
 __all__ = [
     "cachemux",

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cachemux"
-version = "0.1.0"
+version = "0.1.1"
 description = "One wrapper for LLM context caching across providers. Measures whether it pays, and sets it up when it does."
 readme = "README.md"
 requires-python = ">=3.9"
