@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..analysis import PrefixProfile, blocks_for, estimate_reuse
+from ..analysis import PrefixProfile, blocks_for, estimate_reuse, family_reuse
 from ..economics import Pricing, pricing_for, should_cache
 from ..providers import GOOGLE, UNKNOWN, Applied, Usage, adapter_for, dig, minimum_tokens
 from ..providers import google as google_provider
@@ -98,38 +98,33 @@ class Recorder:
         if profile is None or len(profile.sequences) < 2:
             return kwargs
 
-        # This request must actually share the measured stable prefix.
+        # Judged per request, not per model. Across everything one model
+        # serves (several personas, several tenants) nothing may be stable,
+        # while each request still repeats the prefix of its own family.
         blocks = blocks_for(provider, kwargs)
-        reference = profile.sequences[0]
-        shared = 0
-        for i in range(min(profile.stable_blocks, len(blocks))):
-            if blocks[i].digest != reference[i].digest:
-                break
-            shared += 1
-        if shared == 0:
-            return kwargs
-
-        reuse = estimate_reuse(profile)
-        if reuse is None:
+        candidates = family_reuse(profile, blocks)
+        if not candidates:
             return kwargs
 
         if provider == GOOGLE:
-            return self._prepare_google(kwargs, blocks, reuse, model, profile, client)
+            # Only the system instruction is rented: the shortest shared prefix.
+            return self._prepare_google(kwargs, blocks, candidates[-1][1], model, profile, client)
 
+        # Longest prefix first: cache as much as recent reuse can pay for.
         # base rate 1.0: worth_it depends only on the multipliers.
-        decision = should_cache(
-            pricing_for(provider, 1.0),
-            tokens=sum(b.tokens for b in blocks[:shared]),
-            expected_reads=reuse,
-            minimum_tokens=minimum_tokens(provider, model),
-        )
-        if not decision.worth_it:
-            return kwargs
-
-        applied = adapter.apply(kwargs, blocks, shared)
-        if applied.changed:
-            self._note(applied)
-        return applied.kwargs
+        for shared, reuse in candidates:
+            decision = should_cache(
+                pricing_for(provider, 1.0),
+                tokens=sum(b.tokens for b in blocks[:shared]),
+                expected_reads=reuse,
+                minimum_tokens=minimum_tokens(provider, model),
+            )
+            if decision.worth_it:
+                applied = adapter.apply(kwargs, blocks, shared)
+                if applied.changed:
+                    self._note(applied)
+                return applied.kwargs
+        return kwargs
 
     def _prepare_google(
         self,

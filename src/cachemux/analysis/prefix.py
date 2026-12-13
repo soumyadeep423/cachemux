@@ -191,6 +191,43 @@ class PrefixProfile:
         return "\n".join(lines)
 
 
+def shared_prefix(a: list[Block], b: list[Block]) -> int:
+    """How many leading blocks two requests have in common."""
+    count = 0
+    for x, y in zip(a, b):
+        if x.digest != y.digest:
+            break
+        count += 1
+    return count
+
+
+def family_reuse(
+    profile: PrefixProfile, blocks: list[Block], window_seconds: float = 300.0
+) -> list[tuple[int, float]]:
+    """For one outgoing request: which of its prefixes recent traffic reuses.
+
+    Returns (prefix length in blocks, reuse count) pairs, longest prefix first.
+    The reuse count is how often requests sharing at least that prefix arrived
+    while a cache would still be warm, the same rule `estimate_reuse` applies.
+
+    The question is asked per request on purpose. An app that runs many system
+    prompts on one model (personas, tenants) has no prefix that is stable
+    across all its traffic, yet each request still repeats its own family's
+    prefix. Comparing a request with the requests that resemble it finds that.
+    """
+    overlaps = [
+        (shared_prefix(sequence, blocks), seen)
+        for sequence, seen in zip(profile.sequences, profile.times)
+    ]
+    out = []
+    for length in sorted({n for n, _ in overlaps if n > 0}, reverse=True):
+        times = [seen for n, seen in overlaps if n >= length]
+        gaps = zip(times, times[1:])
+        reuse = sum(1 for earlier, later in gaps if later - earlier <= window_seconds)
+        out.append((length, float(reuse)))
+    return out
+
+
 def estimate_reuse(profile: PrefixProfile, window_seconds: float = 300.0) -> Optional[float]:
     """How many times the stable prefix was reused while a cache would be warm.
 
