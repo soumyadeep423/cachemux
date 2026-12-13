@@ -28,14 +28,21 @@ class Block:
 
     label: str
     text: str
+    # Derived from `text` once, at construction. They used to be properties,
+    # which re-hashed the whole text on every comparison against history.
+    digest: str = ""
+    tokens: int = 0
 
-    @property
-    def digest(self) -> str:
-        return hashlib.sha256(self.text.encode("utf-8")).hexdigest()[:16]
+    def __post_init__(self) -> None:
+        if not self.digest:
+            digest = hashlib.sha256(self.text.encode("utf-8")).hexdigest()[:16]
+            object.__setattr__(self, "digest", digest)
+        if not self.tokens:
+            object.__setattr__(self, "tokens", max(1, len(self.text) // CHARS_PER_TOKEN))
 
-    @property
-    def tokens(self) -> int:
-        return max(1, len(self.text) // CHARS_PER_TOKEN)
+    def stripped(self) -> "Block":
+        """The same block without its text: all that history needs to keep."""
+        return Block(self.label, "", self.digest, self.tokens)
 
 
 def _stringify(value: Any) -> str:
@@ -105,10 +112,18 @@ class PrefixProfile:
     # One timestamp per sequence: caches expire, so reuse is only reuse if it
     # happens while the cache entry is still alive.
     times: list[float] = field(default_factory=list)
+    # A sliding window, not a full history: a long-running server would
+    # otherwise grow without bound and get slower with every request.
+    max_history: int = 256
 
     def add(self, blocks: list[Block]) -> None:
-        self.sequences.append(blocks)
+        # Digests and token counts only. The prompt text itself is never kept.
+        self.sequences.append([b.stripped() for b in blocks])
         self.times.append(time.time())
+        extra = len(self.sequences) - self.max_history
+        if extra > 0:
+            del self.sequences[:extra]
+            del self.times[:extra]
 
     @property
     def stable_blocks(self) -> int:

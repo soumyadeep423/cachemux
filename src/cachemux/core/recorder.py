@@ -37,13 +37,19 @@ class Call:
 class Recorder:
     """Holds intercepted calls and the prefix shape of the requests behind them."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_calls: int = 10_000) -> None:
+        # The most recent `max_calls` calls; older ones are dropped so memory
+        # stays flat. Totals and the report cover this window.
+        self.max_calls = max_calls
         self.calls: list[Call] = []
         # Keyed by (provider, model): prefix stability is only meaningful within
         # one model, since a different model is a different cache entirely.
         self.profiles: dict[tuple, PrefixProfile] = {}
-        # What auto mode did to requests, newest last, for inspection.
+        # What auto mode did to requests, newest last, for inspection. Kept
+        # without the request body, and bounded; the counters hold the totals.
         self.applied: list = []
+        self.applied_count = 0
+        self.refused_count = 0
         # Explicit Gemini caches this recorder rented, keyed by
         # (provider, model, prefix digest) so a changed prompt never reuses a
         # stale cache. ponytail: in-process only; persist if multi-proc matters.
@@ -51,6 +57,18 @@ class Recorder:
 
     def record(self, call: Call) -> None:
         self.calls.append(call)
+        if len(self.calls) > self.max_calls:
+            del self.calls[: len(self.calls) - self.max_calls]
+
+    def _note(self, applied: Applied) -> None:
+        """Remember what auto mode did, never the request it did it to."""
+        if applied.changed:
+            self.applied_count += 1
+        else:
+            self.refused_count += 1
+        self.applied.append(Applied(applied.changed, applied.action, {}))
+        if len(self.applied) > 1_000:
+            del self.applied[:-1_000]
 
     def observe(self, provider: str, model: Optional[str], kwargs: dict) -> None:
         """Record the block structure of a successfully answered request."""
@@ -110,7 +128,7 @@ class Recorder:
 
         applied = adapter.apply(kwargs, blocks, shared)
         if applied.changed:
-            self.applied.append(applied)
+            self._note(applied)
         return applied.kwargs
 
     def _prepare_google(
@@ -141,7 +159,7 @@ class Recorder:
             if live["name"] is None:  # a denied rental, still cooling down
                 return kwargs
             applied = google_provider.apply(kwargs, live["name"])
-            self.applied.append(applied)
+            self._note(applied)
             return applied.kwargs
 
         # TTL = the observed traffic window, clamped to [1 minute, 1 hour]:
@@ -164,13 +182,13 @@ class Recorder:
             # one TTL so every subsequent call does not retry a doomed billable
             # request, and surface it instead of failing silently.
             self.rented[key] = {"name": None, "expires": now + ttl_seconds}
-            self.applied.append(Applied(False, f"rent refused: {exc}", kwargs))
+            self._note(Applied(False, f"rent refused: {exc}", kwargs))
             return kwargs
         if not name:
             return kwargs
         self.rented[key] = {"name": name, "expires": now + ttl_seconds}
         applied = google_provider.apply(kwargs, name)
-        self.applied.append(applied)
+        self._note(applied)
         return applied.kwargs
 
     @property
@@ -227,8 +245,7 @@ class Recorder:
             f"  cache reads     : {t['cache_read_tokens']:,}",
             f"  cache writes    : {t['cache_write_tokens']:,}",
         ]
-        changed = sum(1 for a in self.applied if a.changed)
-        refused = len(self.applied) - changed
+        changed, refused = self.applied_count, self.refused_count
         if changed:
             lines.append(f"  auto applied    : {changed} requests")
         if refused:
