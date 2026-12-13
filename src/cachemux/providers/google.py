@@ -10,12 +10,16 @@ Docs (Aug 2026):
   usage.total_cached_tokens                  (newer SDKs, hence both are tried)
   minimum 4,096 tokens on Gemini 3.x Flash, 2,048 on 2.5
   explicit cache TTL defaults to 1 hour when unset
+
+Rent and reads both scale with the size of the prefix, so size cancels out and
+one number decides everything: how many times an hour the cache is read. Rent
+pays for itself above `storage ratio / 0.9` reads per hour it exists.
 """
 import copy
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from .base import Applied, Usage, first_int, match_minimum
+from .base import Applied, Usage, first_int, match_minimum, match_table
 
 NAME = "google"
 
@@ -25,6 +29,23 @@ MINIMUMS = [
     ("gemini-3", 4096),
     ("gemini-2-5", 2048),
 ]
+
+# What one hour of storage costs, relative to sending the same tokens once as
+# plain input: (storage $ per MTok-hour) / (input $ per MTok). Reconciled
+# against real billing: Gemini 3 Flash breaks even at 2.22 reads per rented
+# hour and 2.5 Flash at 3.70, which are these ratios divided by 0.9.
+STORAGE_RATIOS = [
+    ("gemini-3-flash", 2.0),
+    ("gemini-2-5-flash", 3.33),
+]
+# A model with no measured ratio is assumed expensive, so a rental there has to
+# clear a high bar. Pass storage_per_mtok_hour to pricing_for() to set your own.
+DEFAULT_STORAGE_RATIO = 4.0
+
+# A short rental that renews while it is being read (see Recorder). Reuse is
+# bursty: a prefix is either being hit right now or it is finished, so a fixed
+# hour mostly pays rent on caches nobody will read again.
+TTL_SECONDS = 600.0
 
 
 def extract_usage(response: Any) -> Usage:
@@ -52,6 +73,10 @@ def extract_usage(response: Any) -> Usage:
 
 def minimum_tokens(model: Optional[str]) -> int:
     return match_minimum(model, MINIMUMS, 2048)
+
+
+def storage_ratio(model: Optional[str]) -> float:
+    return match_table(model, STORAGE_RATIOS, DEFAULT_STORAGE_RATIO)
 
 
 @dataclass(frozen=True)
@@ -106,6 +131,11 @@ def rent(client: Any, model: Optional[str], system: Any, ttl_seconds: float) -> 
         config={"system_instruction": system, "ttl": f"{int(ttl_seconds)}s"},
     )
     return getattr(cache, "name", None)
+
+
+def renew(client: Any, cache_name: str, ttl_seconds: float) -> None:
+    """Push an existing cache's expiry out by one more TTL."""
+    client.caches.update(name=cache_name, config={"ttl": f"{int(ttl_seconds)}s"})
 
 
 def apply(kwargs: dict, cache_name: str) -> Applied:

@@ -175,7 +175,7 @@ def test_gemini_rents_a_cache_and_rewrites_the_request():
     # Rented exactly once, holding the system instruction, with a bounded TTL.
     (rental,) = created
     assert rental["config"]["system_instruction"] == GOOGLE_SYSTEM
-    assert rental["config"]["ttl"] == "60s"
+    assert rental["config"]["ttl"] == "600s"  # short, and renewed while it is read
 
     # Requests before break-even are untouched; after it they point at the
     # cache and no longer carry the system instruction.

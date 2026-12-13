@@ -16,6 +16,7 @@ from typing import Optional
 
 from ..providers import ANTHROPIC, GOOGLE, OPENAI
 from ..providers import anthropic as anthropic_provider
+from ..providers import google as google_provider
 
 
 @dataclass(frozen=True)
@@ -48,8 +49,8 @@ class Pricing:
 MULTIPLIERS = {
     ANTHROPIC: {"cache_read_multiplier": 0.1, "cache_write_multiplier": 1.25},
     OPENAI: {"cache_read_multiplier": 0.1, "cache_write_multiplier": 1.25},
-    GOOGLE: {"cache_read_multiplier": 0.1, "cache_write_multiplier": 0.0,
-             "storage_per_mtok_hour": 1.0},
+    # Storage is priced per model, so pricing_for() fills it in.
+    GOOGLE: {"cache_read_multiplier": 0.1, "cache_write_multiplier": 0.0},
 }
 
 
@@ -64,6 +65,9 @@ def pricing_for(
     fields.update(MULTIPLIERS.get(provider, {}))
     if provider == ANTHROPIC:
         fields["cache_read_multiplier"] = anthropic_provider.read_multiplier(model)
+    if provider == GOOGLE:
+        ratio = google_provider.storage_ratio(model)
+        fields["storage_per_mtok_hour"] = ratio * base_input_per_mtok
     fields.update(overrides)
     return Pricing(base_input_per_mtok=base_input_per_mtok, **fields)
 
@@ -104,11 +108,15 @@ def should_cache(
     expected_reads: float,
     minimum_tokens: int = 0,
     ttl_hours: float = 0.0,
+    implicit_hit_rate: float = 0.0,
 ) -> Verdict:
     """Decide whether caching this prefix is worth it.
 
     `expected_reads` is how often the prefix is reused while the cache is alive,
     which the analysis layer measures from real traffic.
+
+    `implicit_hit_rate` applies to rented caches: it is the share of reads the
+    provider already serves from cache for free. Rent only buys the rest.
     """
     if minimum_tokens and tokens < minimum_tokens:
         return Verdict(
@@ -122,6 +130,10 @@ def should_cache(
         saving_per_read = pricing.uncached_cost(tokens) - pricing.read_cost(tokens)
         if saving_per_read <= 0:
             return Verdict(None, False, "cache reads cost as much as uncached input")
+        # A read implicit caching would have served anyway is not a saving.
+        saving_per_read *= 1.0 - min(1.0, max(0.0, implicit_hit_rate))
+        if saving_per_read <= 0:
+            return Verdict(None, False, "implicit caching already serves these reads for free")
         needed = pricing.storage_cost(tokens, ttl_hours) / saving_per_read
         return Verdict(
             needed, expected_reads >= needed,

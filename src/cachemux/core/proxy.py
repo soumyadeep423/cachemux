@@ -102,11 +102,11 @@ def instrument(
     """Wrap a provider's create() so the call is timed and its usage recorded,
     and (in auto mode) so caching is set up when measurement says it pays."""
 
-    def prepare(kwargs: dict) -> dict:
+    def prepare(kwargs: dict, blocking: bool = True) -> dict:
         if not auto:
             return kwargs
         try:
-            return recorder.prepare(provider, kwargs, root)
+            return recorder.prepare(provider, kwargs, root, blocking=blocking)
         except Exception:  # noqa: BLE001 - a failed setup must not fail the call
             return kwargs
 
@@ -116,7 +116,7 @@ def instrument(
         except Exception:  # noqa: BLE001 - observation must not break the caller
             pass
 
-    def finish(response: Any, model: Optional[str], started: float) -> None:
+    def finish(response: Any, model: Optional[str], started: float, rewritten: bool) -> None:
         try:
             recorder.record(
                 Call(
@@ -125,6 +125,7 @@ def instrument(
                     model=model,
                     latency_ms=(time.perf_counter() - started) * 1000,
                     usage=extract_usage(provider, response),
+                    auto=rewritten,
                 )
             )
         except Exception:  # noqa: BLE001
@@ -148,7 +149,7 @@ def instrument(
 
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
             model, started = kwargs.get("model"), time.perf_counter()
-            send = prepare(kwargs)
+            send = prepare(kwargs, blocking=False)
             try:
                 response = await fn(*args, **send)
             except BaseException as exc:
@@ -158,7 +159,7 @@ def instrument(
             # request never wrote a cache, and profiling the modified request
             # would make our own markers look like prompt drift.
             observe(kwargs)
-            finish(response, model, started)
+            finish(response, model, started, send is not kwargs)
             return response
 
         return async_wrapper
@@ -172,7 +173,7 @@ def instrument(
             fail(exc, model, started)
             raise
         observe(kwargs)
-        finish(response, model, started)
+        finish(response, model, started, send is not kwargs)
         return response
 
     return wrapper

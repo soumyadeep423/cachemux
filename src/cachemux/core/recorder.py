@@ -4,11 +4,12 @@ The recorder is deliberately the only place that turns tokens into money, and
 it does so only when the caller supplies a rate. Reporting a dollar figure from
 a bundled price list would be a number that goes stale without anyone noticing.
 """
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..analysis import PrefixProfile, blocks_for, estimate_reuse, family_reuse
+from ..analysis import PrefixProfile, blocks_for, estimate_reuse, family_reuse, shared_prefix
 from ..economics import Pricing, pricing_for, should_cache
 from ..providers import GOOGLE, UNKNOWN, Applied, Usage, adapter_for, dig, minimum_tokens
 from ..providers import google as google_provider
@@ -24,6 +25,8 @@ class Call:
     latency_ms: float = 0.0
     usage: Usage = field(default_factory=Usage)
     error: Optional[str] = None
+    # True when auto mode rewrote this request before it was sent.
+    auto: bool = False
 
     def __repr__(self) -> str:  # keeps `print(recorder.calls)` readable
         u = self.usage
@@ -37,7 +40,11 @@ class Call:
 class Recorder:
     """Holds intercepted calls and the prefix shape of the requests behind them."""
 
-    def __init__(self, max_calls: int = 10_000) -> None:
+    def __init__(
+        self,
+        max_calls: int = 10_000,
+        gemini_ttl_seconds: float = google_provider.TTL_SECONDS,
+    ) -> None:
         # The most recent `max_calls` calls; older ones are dropped so memory
         # stays flat. Totals and the report cover this window.
         self.max_calls = max_calls
@@ -54,6 +61,11 @@ class Recorder:
         # (provider, model, prefix digest) so a changed prompt never reuses a
         # stale cache. ponytail: in-process only; persist if multi-proc matters.
         self.rented: dict[tuple, dict] = {}
+        self.gemini_ttl_seconds = gemini_ttl_seconds
+        # Guards `rented` and `_busy`. `_busy` holds prefixes with a rent or a
+        # renewal in flight, so concurrent requests never pay for it twice.
+        self._lock = threading.Lock()
+        self._busy: set = set()
 
     def record(self, call: Call) -> None:
         self.calls.append(call)
@@ -75,7 +87,9 @@ class Recorder:
         profile = self.profiles.setdefault((provider, model), PrefixProfile())
         profile.add(blocks_for(provider, kwargs))
 
-    def prepare(self, provider: str, kwargs: dict, client: object = None) -> dict:
+    def prepare(
+        self, provider: str, kwargs: dict, client: object = None, blocking: bool = True
+    ) -> dict:
         """Set up caching on an outgoing request, when measurement says it pays.
 
         Anthropic gets a cache_control breakpoint at the measured stable prefix,
@@ -107,8 +121,7 @@ class Recorder:
             return kwargs
 
         if provider == GOOGLE:
-            # Only the system instruction is rented: the shortest shared prefix.
-            return self._prepare_google(kwargs, blocks, candidates[-1][1], model, profile, client)
+            return self._prepare_google(kwargs, blocks, model, profile, client, blocking)
 
         # Longest prefix first: cache as much as recent reuse can pay for.
         # base rate 1.0: worth_it depends only on the multipliers.
@@ -130,12 +143,16 @@ class Recorder:
         self,
         kwargs: dict,
         blocks: list,
-        reuse: float,
         model: Optional[str],
         profile: PrefixProfile,
         client: object,
+        blocking: bool,
     ) -> dict:
         """Rent an explicit Gemini cache for the system prompt, or reuse ours.
+
+        The rental is short (`gemini_ttl_seconds`) and renews itself while it is
+        being read, so a busy prefix stays cached and an abandoned one stops
+        costing rent within one window.
 
         ponytail: only the system instruction is cached, not stable leading
         contents; extend the rented payload if measurement shows contents-heavy
@@ -148,43 +165,122 @@ class Recorder:
             return kwargs
 
         key = (GOOGLE, model, blocks[0].digest)
+        ttl = self.gemini_ttl_seconds
         now = time.time()
-        live = self.rented.get(key)
-        if live and live["expires"] > now:
-            if live["name"] is None:  # a denied rental, still cooling down
+        with self._lock:
+            live = self.rented.get(key)
+            if live is not None and live["expires"] <= now:
+                live = None
+            # Renew in the back half of the window only, and once at a time, so
+            # a burst of reads sends one update and not one per read.
+            renew = (
+                live is not None
+                and live["name"] is not None
+                and blocking
+                and live["expires"] - now < ttl / 2
+                and key not in self._busy
+            )
+            if renew:
+                self._busy.add(key)
+
+        if live is not None:
+            name = live["name"]
+            if name is None:  # a denied rental, still cooling down
                 return kwargs
-            applied = google_provider.apply(kwargs, live["name"])
+            if renew:
+                self._in_background(lambda: self._renew(client, key, name, ttl))
+            applied = google_provider.apply(kwargs, name)
             self._note(applied)
             return applied.kwargs
 
-        # TTL = the observed traffic window, clamped to [1 minute, 1 hour]:
-        # rent accrues for the whole TTL whether or not anyone reads.
-        ttl_seconds = max(60.0, min(3600.0, profile.times[-1] - profile.times[0]))
+        if not blocking:
+            # Renting is a network call. On an event loop it would stall every
+            # other task, so async callers only ever reuse a live rental.
+            return kwargs
+
+        # "The next window will look like the last one": the reads a rental
+        # would get are the matching requests seen within one TTL.
+        recent = sum(
+            1
+            for sequence, seen in zip(profile.sequences, profile.times)
+            if now - seen <= ttl and shared_prefix(sequence, blocks) >= 1
+        )
         decision = should_cache(
-            pricing_for(GOOGLE, 1.0),
+            pricing_for(GOOGLE, 1.0, model),
             tokens=blocks[0].tokens,
-            expected_reads=reuse,
+            expected_reads=float(recent),
             minimum_tokens=minimum_tokens(GOOGLE, model),
-            ttl_hours=ttl_seconds / 3600,
+            ttl_hours=ttl / 3600,
+            implicit_hit_rate=self.implicit_hit_rate(GOOGLE, model),
         )
         if not decision.worth_it:
             return kwargs
 
+        with self._lock:
+            if key in self._busy:
+                return kwargs  # another thread is renting this prefix right now
+            self._busy.add(key)
         try:
-            name = google_provider.rent(client, model, system, ttl_seconds)
+            name = google_provider.rent(client, model, system, ttl)
         except Exception as exc:  # noqa: BLE001
             # Rent denied (quota, permissions, tier). Remember the refusal for
             # one TTL so every subsequent call does not retry a doomed billable
             # request, and surface it instead of failing silently.
-            self.rented[key] = {"name": None, "expires": now + ttl_seconds}
+            with self._lock:
+                self.rented[key] = {"name": None, "expires": now + ttl}
             self._note(Applied(False, f"rent refused: {exc}", kwargs))
             return kwargs
+        finally:
+            with self._lock:
+                self._busy.discard(key)
         if not name:
             return kwargs
-        self.rented[key] = {"name": name, "expires": now + ttl_seconds}
+        with self._lock:
+            started = time.time()
+            # Drop rentals that have lapsed, so this map cannot grow forever.
+            self.rented = {k: v for k, v in self.rented.items() if v["expires"] > started}
+            self.rented[key] = {"name": name, "expires": started + ttl}
         applied = google_provider.apply(kwargs, name)
         self._note(applied)
         return applied.kwargs
+
+    def _renew(self, client: object, key: tuple, name: str, ttl: float) -> None:
+        try:
+            google_provider.renew(client, name, ttl)
+            with self._lock:
+                live = self.rented.get(key)
+                if live is not None and live["name"] == name:
+                    live["expires"] = time.time() + ttl
+        except Exception:  # noqa: BLE001
+            # Letting a cache lapse is the correct fallback: a failed renewal
+            # costs one later miss and never a request.
+            pass
+        finally:
+            with self._lock:
+                self._busy.discard(key)
+
+    def _in_background(self, work) -> None:
+        """Run `work` off the request path. A method so tests can run it inline."""
+        threading.Thread(target=work, daemon=True).start()
+
+    def implicit_hit_rate(self, provider: str, model: Optional[str], last: int = 50) -> float:
+        """Share of recent untouched calls that were served from cache anyway.
+
+        On Gemini that is implicit caching doing the job for free. Calls auto
+        mode rewrote are left out: their hits were paid for, not free.
+        """
+        seen = [
+            c
+            for c in self.calls
+            if c.provider == provider
+            and c.model == model
+            and c.error is None
+            and not c.auto
+            and c.usage.reported
+        ][-last:]
+        if not seen:
+            return 0.0
+        return sum(1 for c in seen if c.usage.cache_hit) / len(seen)
 
     @property
     def hit_rate(self) -> Optional[float]:

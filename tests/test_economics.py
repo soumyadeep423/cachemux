@@ -52,17 +52,18 @@ def test_below_the_provider_minimum_nothing_is_cached():
 
 
 def test_rented_cache_needs_enough_reads_to_cover_the_rent():
-    """storage 1.0/mtok/hour against a 0.9/mtok saving per read -> 1.11 reads/hour."""
-    p = pricing_for(GOOGLE, base_input_per_mtok=1.0)
+    """Gemini 3 Flash: an hour of storage costs 2.0x the input price, against a
+    0.9x saving per read -> 2.22 reads per rented hour."""
+    p = pricing_for(GOOGLE, base_input_per_mtok=1.0, model="gemini-3-flash")
     verdict = should_cache(p, tokens=100_000, expected_reads=5, ttl_hours=1.0)
-    assert verdict.reads_needed == pytest.approx(1.111, rel=1e-2)
+    assert verdict.reads_needed == pytest.approx(2.222, rel=1e-2)
     assert verdict.worth_it
 
 
 def test_a_long_ttl_can_make_a_rented_cache_lose_money():
-    p = pricing_for(GOOGLE, base_input_per_mtok=1.0)
+    p = pricing_for(GOOGLE, base_input_per_mtok=1.0, model="gemini-3-flash")
     verdict = should_cache(p, tokens=100_000, expected_reads=5, ttl_hours=24.0)
-    assert verdict.reads_needed == pytest.approx(26.67, rel=1e-2)
+    assert verdict.reads_needed == pytest.approx(53.33, rel=1e-2)
     assert verdict.worth_it is False
     assert "rent" in verdict.reason
 
