@@ -6,7 +6,7 @@ ADAPTERS. Nothing above this package branches on provider identity.
 from typing import Any, Optional
 
 from . import anthropic, google, openai
-from .base import Applied, Usage, dig, first_int
+from .base import Applied, Usage, dig, first_int, merge_usage
 
 OPENAI = openai.NAME
 ANTHROPIC = anthropic.NAME
@@ -24,8 +24,8 @@ CALL_PATHS = {name: module.CALL_PATHS for name, module in ADAPTERS.items()}
 __all__ = [
     "ADAPTERS", "CALL_PATHS", "Applied", "Usage",
     "OPENAI", "ANTHROPIC", "GOOGLE", "UNKNOWN",
-    "adapter_for", "detect_provider", "extract_usage", "minimum_tokens",
-    "dig", "first_int",
+    "adapter_for", "detect_provider", "extract_usage", "extract_stream_usage",
+    "minimum_tokens", "dig", "first_int", "merge_usage",
 ]
 
 
@@ -53,6 +53,21 @@ def adapter_for(provider: str):
 def extract_usage(provider: str, response: Any) -> Usage:
     adapter = adapter_for(provider)
     return adapter.extract_usage(response) if adapter else Usage()
+
+
+def extract_stream_usage(provider: str, event: Any) -> Usage:
+    """Usage carried by one stream event, wherever that provider puts it.
+
+    Gemini and OpenAI Chat put it on the chunk itself, Anthropic's first event
+    nests it under `message`, and OpenAI Responses nests it under `response`.
+    """
+    for candidate in (event, dig(event, ("message",)), dig(event, ("response",))):
+        if candidate is None:
+            continue
+        usage = extract_usage(provider, candidate)
+        if usage.reported:
+            return usage
+    return Usage()
 
 
 def minimum_tokens(provider: str, model: Optional[str]) -> int:

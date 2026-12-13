@@ -4,6 +4,7 @@ Observation must never be the reason a request fails, so every bookkeeping step
 runs after the response is in hand and is wrapped so it cannot raise into the
 caller's code path.
 """
+import asyncio
 import inspect
 import time
 from collections.abc import Callable, Sequence
@@ -11,6 +12,16 @@ from typing import Any, Optional
 
 from ..providers import CALL_PATHS, UNKNOWN, detect_provider, extract_usage
 from .recorder import Call, Recorder
+from .stream import Meter, StreamProxy
+
+
+def on_event_loop() -> bool:
+    """Whether this thread is running an event loop right now."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
 
 
 class Proxy:
@@ -102,6 +113,9 @@ def instrument(
     """Wrap a provider's create() so the call is timed and its usage recorded,
     and (in auto mode) so caching is set up when measurement says it pays."""
 
+    # A path that can only stream (generate_content_stream, messages.stream).
+    always_streams = method.rsplit(".", 1)[-1].endswith("stream")
+
     def prepare(kwargs: dict, blocking: bool = True) -> dict:
         if not auto:
             return kwargs
@@ -116,7 +130,7 @@ def instrument(
         except Exception:  # noqa: BLE001 - observation must not break the caller
             pass
 
-    def finish(response: Any, model: Optional[str], started: float, rewritten: bool) -> None:
+    def record(usage: Any, model: Optional[str], started: float, rewritten: bool) -> None:
         try:
             recorder.record(
                 Call(
@@ -124,12 +138,30 @@ def instrument(
                     method=method,
                     model=model,
                     latency_ms=(time.perf_counter() - started) * 1000,
-                    usage=extract_usage(provider, response),
+                    usage=usage,
                     auto=rewritten,
                 )
             )
         except Exception:  # noqa: BLE001
             pass
+
+    def deliver(response: Any, kwargs: dict, send: dict, model: Optional[str], started: float):
+        """Hand the response back: recorded now, or metered if it is a stream."""
+        rewritten = send is not kwargs
+        if always_streams or kwargs.get("stream"):
+            # Usage is only known when the stream ends, so the call is recorded
+            # then, with the time the whole stream took.
+            try:
+                meter = Meter(provider, lambda usage: record(usage, model, started, rewritten))
+                return StreamProxy(response, meter)
+            except Exception:  # noqa: BLE001
+                return response
+        try:
+            usage = extract_usage(provider, response)
+        except Exception:  # noqa: BLE001
+            return response
+        record(usage, model, started, rewritten)
+        return response
 
     def fail(exc: BaseException, model: Optional[str], started: float) -> None:
         try:
@@ -149,6 +181,7 @@ def instrument(
 
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
             model, started = kwargs.get("model"), time.perf_counter()
+            # Never block the event loop on a setup call (see Recorder).
             send = prepare(kwargs, blocking=False)
             try:
                 response = await fn(*args, **send)
@@ -159,22 +192,34 @@ def instrument(
             # request never wrote a cache, and profiling the modified request
             # would make our own markers look like prompt drift.
             observe(kwargs)
-            finish(response, model, started, send is not kwargs)
-            return response
+            return deliver(response, kwargs, send, model, started)
 
         return async_wrapper
 
+    async def settle(pending: Any, kwargs: dict, send: dict, model: Optional[str], started: float):
+        try:
+            response = await pending
+        except BaseException as exc:
+            fail(exc, model, started)
+            raise
+        observe(kwargs)
+        return deliver(response, kwargs, send, model, started)
+
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         model, started = kwargs.get("model"), time.perf_counter()
-        send = prepare(kwargs)
+        send = prepare(kwargs, blocking=not on_event_loop())
         try:
             response = fn(*args, **send)
         except BaseException as exc:
             fail(exc, model, started)
             raise
+        # The OpenAI and Anthropic async clients wrap `create` in a decorator,
+        # so it is not a coroutine function: it is a plain function that hands
+        # back a coroutine. The answer exists only once that has been awaited.
+        if inspect.isawaitable(response):
+            return settle(response, kwargs, send, model, started)
         observe(kwargs)
-        finish(response, model, started, send is not kwargs)
-        return response
+        return deliver(response, kwargs, send, model, started)
 
     return wrapper
 

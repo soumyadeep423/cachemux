@@ -23,7 +23,8 @@ from .base import Applied, Usage, first_int, match_minimum, match_table
 
 NAME = "anthropic"
 
-CALL_PATHS = [("messages", "create")]
+# `create` covers stream=True; `stream` is the SDK's streaming helper.
+CALL_PATHS = [("messages", "create"), ("messages", "stream")]
 
 # Below these sizes the request is processed without caching and no error is
 # returned, so an unchecked prefix quietly pays full price.

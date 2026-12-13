@@ -44,6 +44,24 @@ class Usage:
         )
 
 
+def merge_usage(earlier: Usage, later: Usage) -> Usage:
+    """Combine usage seen across the events of one stream.
+
+    A stream reports usage in pieces (input counts first, the output count
+    last), so for each field the latest reported value wins.
+    """
+
+    def pick(old: Optional[int], new: Optional[int]) -> Optional[int]:
+        return new if new is not None else old
+
+    return Usage(
+        input_tokens=pick(earlier.input_tokens, later.input_tokens),
+        output_tokens=pick(earlier.output_tokens, later.output_tokens),
+        cache_read_tokens=pick(earlier.cache_read_tokens, later.cache_read_tokens),
+        cache_write_tokens=pick(earlier.cache_write_tokens, later.cache_write_tokens),
+    )
+
+
 @dataclass(frozen=True)
 class Applied:
     """What an adapter did to a request, so the decision can be inspected."""

@@ -23,7 +23,13 @@ from .base import Applied, Usage, first_int, match_minimum, match_table
 
 NAME = "google"
 
-CALL_PATHS = [("models", "generate_content")]
+# Sync and async (`client.aio`), each in its plain and its streaming form.
+CALL_PATHS = [
+    ("models", "generate_content"),
+    ("models", "generate_content_stream"),
+    ("aio", "models", "generate_content"),
+    ("aio", "models", "generate_content_stream"),
+]
 
 MINIMUMS = [
     ("gemini-3", 4096),
