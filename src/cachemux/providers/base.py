@@ -75,12 +75,21 @@ def first_int(obj: Any, *paths: Sequence[str]) -> Optional[int]:
     return None
 
 
-def match_minimum(model: Optional[str], table: Sequence[tuple], default: int) -> int:
-    """Look up a model's minimum cacheable size by substring match."""
+def match_table(model: Optional[str], table: Sequence[tuple], default: Any) -> Any:
+    """Look up a per-model value by substring match; the first match wins.
+
+    Tables are therefore ordered most specific first: "sonnet-5-5" has to sit
+    above "sonnet-5", or the newer model silently inherits the older value.
+    """
     if not model:
         return default
     needle = model.lower().replace(".", "-")
-    for fragment, minimum in table:
+    for fragment, value in table:
         if not fragment or fragment.replace(".", "-") in needle:
-            return minimum
+            return value
     return default
+
+
+def match_minimum(model: Optional[str], table: Sequence[tuple], default: int) -> int:
+    """Look up a model's minimum cacheable size by substring match."""
+    return match_table(model, table, default)

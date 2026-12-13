@@ -114,7 +114,7 @@ class Recorder:
         # base rate 1.0: worth_it depends only on the multipliers.
         for shared, reuse in candidates:
             decision = should_cache(
-                pricing_for(provider, 1.0),
+                pricing_for(provider, 1.0, model),
                 tokens=sum(b.tokens for b in blocks[:shared]),
                 expected_reads=reuse,
                 minimum_tokens=minimum_tokens(provider, model),
@@ -270,7 +270,7 @@ class Recorder:
             reuse = estimate_reuse(profile)
             if reuse is not None and base_input_per_mtok:
                 decision = should_cache(
-                    pricing_for(provider, base_input_per_mtok),
+                    pricing_for(provider, base_input_per_mtok, model),
                     tokens=profile.stable_tokens,
                     expected_reads=reuse,
                     minimum_tokens=minimum_tokens(provider, model),

@@ -5,8 +5,9 @@ amounts. Multipliers come from provider docs and change rarely; dollar rates
 change often and vary by region, tier and contract. Callers supply their own
 base rate, so cachemux never ships a price list that silently goes stale.
 
-Documented multipliers (Aug 2026):
-  Anthropic  read 0.1x, write 1.25x (5m TTL) or 2.0x (1h)
+Documented multipliers (checked Dec 2026):
+  Anthropic  read 0.1x (0.05x and 0.025x on the newest models, looked up per
+             model), write 1.25x (5m TTL) or 2.0x (1h)
   OpenAI     read 0.1x, write 1.25x on GPT-5.6+, free on earlier models
   Gemini     read 0.1x, plus explicit caches rented per token-hour
 """
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..providers import ANTHROPIC, GOOGLE, OPENAI
+from ..providers import anthropic as anthropic_provider
 
 
 @dataclass(frozen=True)
@@ -51,10 +53,17 @@ MULTIPLIERS = {
 }
 
 
-def pricing_for(provider: str, base_input_per_mtok: float, **overrides) -> Pricing:
-    """Provider defaults with the caller's real base rate applied."""
+def pricing_for(
+    provider: str, base_input_per_mtok: float, model: Optional[str] = None, **overrides
+) -> Pricing:
+    """Provider defaults with the caller's real base rate applied.
+
+    Pass `model` when it is known: some multipliers differ per model.
+    """
     fields = {"cache_read_multiplier": 0.1, "cache_write_multiplier": 1.25}
     fields.update(MULTIPLIERS.get(provider, {}))
+    if provider == ANTHROPIC:
+        fields["cache_read_multiplier"] = anthropic_provider.read_multiplier(model)
     fields.update(overrides)
     return Pricing(base_input_per_mtok=base_input_per_mtok, **fields)
 
