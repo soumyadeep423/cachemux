@@ -6,7 +6,7 @@
 One wrapper makes LLM context caching measurable — and makes it pay — across OpenAI, Anthropic and Gemini.
 
 [![PyPI](https://img.shields.io/pypi/v/cachemux.svg)](https://pypi.org/project/cachemux/)
-[![Tests](https://img.shields.io/badge/tests-79%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-141%20passing-brightgreen.svg)](tests/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue.svg)](pyproject.toml)
 [![Dependencies](https://img.shields.io/badge/dependencies-zero-lightgrey.svg)](pyproject.toml)
@@ -90,7 +90,7 @@ A hit-rate dashboard shows none of that.
 - **Measures** — normalises every provider's cache token counts into one shape, so hit rate and real cost are comparable across providers.
 - **Analyses** — splits each request into hashed blocks and names the exact block stopping your prefix from caching. A timestamp in your system prompt voids everything after it; cachemux points at it.
 - **Decides** — computes the break-even (how many reads a cache needs to pay for its own write, or its rent) and compares it against your *measured* reuse.
-- **Acts** — the default. Once the math clears, requests get caching set up on the way out: a `cache_control` breakpoint on Anthropic, a pinned `prompt_cache_key` on OpenAI, a rented explicit cache on Gemini — rented only when it beats the implicit caching Gemini already does for free. `auto=False` to only observe.
+- **Acts** — the default. Once the math clears, requests get caching set up on the way out: a `cache_control` breakpoint on Anthropic, a pinned `prompt_cache_key` on OpenAI, a rented explicit cache on Gemini. That cache is rented only for the reads implicit caching misses, at the real storage price for the model, and for ten minutes at a time: it renews while it is being read and lapses when it is not. `auto=False` to only observe.
 - **Diagnoses** — when the hit rate drops, `diagnose()` compares two traffic windows and names the block that rotated the cache key.
 
 ## How it works
@@ -142,7 +142,17 @@ Adding a provider is one module in `providers/` and one line in its registry. No
 
 **Working:** measurement, prefix analysis, break-even decisions, drift diagnosis, and automatic application (the default) on all three providers — live-verified against Gemini (rented explicit cache) and OpenAI (accepted `prompt_cache_key`).
 
-**Not measured yet:** streaming. A `create(stream=True)` call returns before usage exists, so such calls are recorded but excluded from the hit rate rather than miscounted as misses.
+**Streaming and async:** measured. A stream is recorded when it ends, with the usage its events carried. Covered: `stream=True` on all three providers, Anthropic's `messages.stream` helper, Gemini's `generate_content_stream`, and the async clients including `client.aio`.
+
+**How it is tested:** 141 tests. The OpenAI and Gemini paths run the real SDKs against a mock transport, with no network and no key, including a full Gemini rent and renewal. The Anthropic paths are tested with fakes only.
+
+**Know before you rely on it:**
+
+- Each caching decision is made per request, against the last 256 requests for that model. No prompt text is kept in memory, only hashes and token counts.
+- OpenAI sends usage on a stream only when you pass `stream_options={"include_usage": True}`. cachemux never adds that for you, because it changes what your code receives. Without it the call is recorded as unmeasured, not as a miss.
+- Async callers never trigger a Gemini rent, because that is a blocking network call. They reuse a rental that a sync caller made.
+- Minimum cacheable sizes and cache prices are facts about someone else's product. The tables here were checked in December 2026 and the current models are pinned by tests. Gemini storage is measured for 3 Flash and 2.5 Flash; any other model uses a cautious default, or the `storage_per_mtok_hour` you pass to `pricing_for()`.
+- State is per process. Two replicas each measure and rent on their own.
 
 ## Development
 
